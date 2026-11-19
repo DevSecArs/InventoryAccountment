@@ -1,0 +1,132 @@
+---
+- name: Прочитать версию ОС и параметры текущего SSH-соединения
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "!min"
+      - distribution
+      - env
+
+- name: Подтвердить Ubuntu и согласованный адрес оператора
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == 'Ubuntu'
+      - ansible_facts.env.SSH_CONNECTION is defined
+      - ansible_facts.env.SSH_CONNECTION.split()[0] == inventory_ssh_source
+      - inventory_public_key is match('^(ssh-|ecdsa-|sk-)[^ \\n]+ +[A-Za-z0-9+/=]+( +[^\\n]*)?$')
+      - inventory_deploy_dir.startswith('/') and inventory_deploy_dir.strip('/') | length > 0
+    fail_msg: Проверьте Ubuntu, адрес SSH-оператора, файл открытого ключа и абсолютный путь каталога приложения.
+    quiet: true
+
+- name: Показать подтверждённую версию Ubuntu
+  ansible.builtin.debug:
+    msg: "Ubuntu {{ ansible_facts.distribution_version }}"
+
+- name: Проверить получение прав root через sudo
+  ansible.builtin.command: /usr/bin/id -u
+  become: true
+  register: inventory_effective_uid
+  changed_when: false
+  failed_when: inventory_effective_uid.rc != 0 or inventory_effective_uid.stdout != '0'
+  check_mode: false
+
+- name: Проверить наличие существующей конфигурации Compose
+  ansible.builtin.stat:
+    path: "{{ inventory_deploy_dir }}/.env"
+    get_checksum: false
+    get_mime: false
+  register: inventory_compose_env
+  become: true
+
+- name: "Проверить обязательный секрет {{ inventory_postgres_password_env }} для нового .env"
+  ansible.builtin.assert:
+    that:
+      - inventory_postgres_password_present
+    quiet: true
+  when: not inventory_compose_env.stat.exists
+  no_log: true
+
+- name: Подготовить системные ресурсы
+  become: true
+  block:
+    - name: Установить необходимые пакеты Ubuntu
+      ansible.builtin.apt:
+        name:
+          - openssh-server
+          - ufw
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Установить Docker Engine и Compose
+      ansible.builtin.import_role:
+        name: docker_engine
+        tasks_from: install
+
+    - name: Создать учётную запись оператора
+      # Доступ к Docker приравнен к правам root, поэтому группы не расширяем.
+      ansible.builtin.user:
+        name: "{{ inventory_service_account }}"
+        create_home: true
+        state: present
+
+    - name: Добавить согласованный открытый ключ оператора
+      ansible.posix.authorized_key:
+        user: "{{ inventory_service_account }}"
+        key: "{{ inventory_public_key }}"
+        state: present
+
+    - name: Создать каталог приложения
+      ansible.builtin.file:
+        path: "{{ inventory_deploy_dir }}"
+        state: directory
+        owner: "{{ inventory_service_account if not inventory_compose_env.stat.exists else omit }}"
+        mode: "{{ '0750' if not inventory_compose_env.stat.exists else omit }}"
+
+    - name: Создать конфигурацию Compose при отсутствии файла
+      ansible.builtin.template:
+        src: compose.env.j2
+        dest: "{{ inventory_deploy_dir }}/.env"
+        owner: "{{ inventory_service_account }}"
+        mode: "0600"
+        force: false
+      when: not inventory_compose_env.stat.exists
+      no_log: true
+      diff: false
+
+    - name: Ограничить права на существующую конфигурацию Compose
+      ansible.builtin.file:
+        path: "{{ inventory_deploy_dir }}/.env"
+        follow: false
+        mode: "0600"
+      when: inventory_compose_env.stat.exists
+
+    - name: Настроить и запустить Docker
+      ansible.builtin.import_role:
+        name: docker_engine
+        tasks_from: configure
+
+    - name: Проверить, что служба SSH запущена
+      ansible.builtin.service:
+        name: ssh
+        state: started
+
+    - name: Управлять firewall
+      when: inventory_manage_firewall | default(true) | bool
+      block:
+        - name: Разрешить SSH с согласованного адреса оператора
+          # UFW фильтрует вход на хост. Публикацию портов Docker этот playbook не настраивает.
+          community.general.ufw:
+            rule: allow
+            proto: tcp
+            from_ip: "{{ inventory_ssh_source }}"
+            port: "{{ ansible_facts.env.SSH_CONNECTION.split()[3] }}"
+
+        - name: Запретить остальные входящие соединения по умолчанию
+          community.general.ufw:
+            direction: incoming
+            default: deny
+
+        - name: Включить UFW
+          community.general.ufw:
+            state: enabled

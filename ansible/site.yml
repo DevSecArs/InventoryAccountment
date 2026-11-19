@@ -1,0 +1,3 @@
+---
+- name: Подготовить окружение и проверить приложение
+  ansible.builtin.import_playbook: cd.yml

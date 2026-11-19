@@ -1,0 +1,42 @@
+---
+- name: Настроить согласованные HTTP registry
+  when: inventory_insecure_registries | default([]) | length > 0
+  block:
+    - name: Проверить наличие конфигурации Docker
+      ansible.builtin.stat:
+        path: /etc/docker/daemon.json
+      register: inventory_docker_config
+
+    - name: Прочитать имеющуюся конфигурацию Docker
+      ansible.builtin.slurp:
+        src: /etc/docker/daemon.json
+      register: inventory_docker_config_file
+      when: inventory_docker_config.stat.exists
+      no_log: true
+
+    - name: Создать каталог конфигурации Docker
+      ansible.builtin.file:
+        path: /etc/docker
+        state: directory
+        mode: "0755"
+
+    - name: Добавить registry с сохранением существующих параметров Docker
+      ansible.builtin.template:
+        src: daemon.json.j2
+        dest: /etc/docker/daemon.json
+        owner: root
+        group: root
+        mode: "{{ inventory_docker_config.stat.mode | default('0600') }}"
+        validate: dockerd --validate --config-file %s
+      no_log: true
+      diff: false
+      vars:
+        inventory_docker_settings: "{{ inventory_docker_config_file.content | b64decode | from_json if inventory_docker_config.stat.exists else {} }}"
+      when: inventory_insecure_registries | difference(inventory_docker_settings.get('insecure-registries', [])) | length > 0
+      notify: Перезапустить Docker
+
+- name: Запустить Docker и включить его при загрузке
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: true

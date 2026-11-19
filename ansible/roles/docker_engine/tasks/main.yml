@@ -1,0 +1,8 @@
+---
+- name: Установить Docker Engine и Compose
+  ansible.builtin.import_tasks: install.yml
+  become: true
+
+- name: Настроить и запустить Docker
+  ansible.builtin.import_tasks: configure.yml
+  become: true

@@ -1,0 +1,8 @@
+---
+- name: Проверить базовый HTTP(S)-адрес
+  ansible.builtin.assert:
+    that:
+      - inventory_readiness_origin is match('^https?://[^/?#@\s]+/?$')
+      - inventory_readiness_origin | urlsplit('hostname') is not none
+    fail_msg: Укажите адрес приложения вида http(s)://хост с необязательным портом.
+    quiet: true

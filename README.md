@@ -140,6 +140,53 @@ PostgreSQL в существующем томе; смену пароля вып�
 Для CI используйте GitHub Actions Secrets и минимальные права штатного
 `GITHUB_TOKEN`; не передавайте секреты через build args или Docker ENV.
 
+## Ansible
+
+Единая точка входа — `ansible/site.yml`: она запускает сценарий `cd.yml`
+(проверка адреса, подготовка узла и readiness). Отдельные точки входа
+`ansible/preflight.yml`, `ansible/prepare.yml` и `ansible/cd.yml` сохранены.
+Общие задачи находятся в `ansible/roles/`:
+
+- `preflight` — локальная проверка параметров, секрета и адреса приложения.
+- `host_prepare` — проверки Ubuntu/SSH/sudo, пользователь, ключ, каталог,
+  защищённый `.env` и UFW; вызывает части роли Docker в исходном порядке.
+- `docker_engine` — установка Engine/Compose, настройка registry с сохранением
+  параметров daemon.json, запуск службы и handler перезапуска Docker.
+- `readiness` — локальный HTTP-запрос `/health/ready` с прежними таймаутами.
+
+Шаблоны `.env` и Docker размещены в `templates/` соответствующих ролей.
+Inventory и общие переменные остаются в прежних каталогах. `cd.yml`
+подготавливает узел и проверяет готовность; доставка образов выполняется
+существующим CI и `deploy/staging-request.sh`.
+
+Проверки из корня на Linux с Ansible из `.github/workflows/ansible.yml`:
+
+```bash
+ansible-galaxy collection install -r ansible/requirements.yml
+ansible-inventory -i ansible/inventories/dev.yml --list
+for playbook in preflight prepare cd site; do
+  ansible-playbook -i ansible/inventories/dev.yml "ansible/$playbook.yml" --syntax-check
+done
+ansible-playbook -i ansible/inventories/dev.yml ansible/preflight.yml
+```
+
+Для preflight передайте `INVENTORY_DEV_POSTGRES_PASSWORD` извне Git.
+Для применения единого сценария:
+
+```bash
+ansible-playbook -i ansible/inventories/dev.yml ansible/site.yml --ask-become-pass
+```
+
+Передайте `INVENTORY_SSH_SOURCE` (адрес SSH-оператора) и
+`INVENTORY_SSH_PUBLIC_KEY_FILE` (путь к открытому ключу на машине оператора).
+Для нового `.env` нужен пароль БД из окружения; существующий `.env`
+не перезаписывается. Приватный SSH-ключ выбирается штатными настройками SSH
+или параметром `--private-key`. При passwordless sudo флаг `--ask-become-pass`
+можно опустить. Параметры Production задаются через `INVENTORY_PRODUCTION_*`
+из inventory. Syntax-check не применяет настройки узла. Обычный запуск
+site/prepare/cd может изменять SSH/UFW и перезапускать Docker; при рефакторинге
+ролей такая подготовка рабочего узла не выполнялась.
+
 ## Локальный Docker Registry
 
 Для локальных сборок используется Docker Registry по адресу

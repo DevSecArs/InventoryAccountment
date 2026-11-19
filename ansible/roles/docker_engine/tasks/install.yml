@@ -1,0 +1,25 @@
+---
+- name: Узнать, установлен ли Docker Engine
+  ansible.builtin.package_facts:
+
+- name: Установить Docker Engine из репозитория Ubuntu
+  ansible.builtin.apt:
+    name: docker.io
+    state: present
+  when:
+    - "'docker-ce' not in ansible_facts.packages"
+    - "'docker.io' not in ansible_facts.packages"
+
+- name: Установить Compose для установленного Docker Engine
+  ansible.builtin.apt:
+    name: "{{ 'docker-compose-plugin' if 'docker-ce' in ansible_facts.packages else 'docker-compose-v2' }}"
+    state: present
+
+- name: Проверить минимальную версию Docker Compose из README
+  ansible.builtin.command: docker compose version --short
+  register: inventory_compose_version
+  changed_when: false
+  failed_when: >-
+    inventory_compose_version.rc != 0 or
+    (inventory_compose_version.stdout | regex_replace('^v', '')) is version('2.22.0', '<')
+  when: not ansible_check_mode
