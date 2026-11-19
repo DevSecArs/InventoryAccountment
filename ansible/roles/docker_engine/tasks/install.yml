@@ -1,19 +1,54 @@
 ---
-- name: Узнать, установлен ли Docker Engine
-  ansible.builtin.package_facts:
-
-- name: Установить Docker Engine из репозитория Ubuntu
+- name: Установить зависимости для официального репозитория Docker
   ansible.builtin.apt:
-    name: docker.io
+    name:
+      - ca-certificates
+      - curl
     state: present
-  when:
-    - "'docker-ce' not in ansible_facts.packages"
-    - "'docker.io' not in ansible_facts.packages"
+    update_cache: true
 
-- name: Установить Compose для установленного Docker Engine
-  ansible.builtin.apt:
-    name: "{{ 'docker-compose-plugin' if 'docker-ce' in ansible_facts.packages else 'docker-compose-v2' }}"
+- name: Создать каталог ключей APT
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Определить архитектуру пакетов Debian
+  ansible.builtin.command: dpkg --print-architecture
+  register: inventory_docker_architecture
+  changed_when: false
+  check_mode: false
+
+- name: Установить ключ подписи Docker
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    dest: /etc/apt/keyrings/docker.asc
+    mode: "0644"
+    force: true
+
+- name: Добавить официальный APT-репозиторий Docker
+  ansible.builtin.deb822_repository:
+    name: docker
+    types: [deb]
+    uris: https://download.docker.com/linux/ubuntu
+    suites: "{{ ansible_distribution_release }}"
+    components: [stable]
+    architectures: "{{ inventory_docker_architecture.stdout }}"
+    signed_by: /etc/apt/keyrings/docker.asc
     state: present
+    install_python_debian: false
+  register: inventory_docker_repository
+
+- name: Установить Docker Engine, CLI, Buildx и Compose из официального репозитория
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    state: present
+    update_cache: "{{ inventory_docker_repository.changed }}"
 
 - name: Проверить минимальную версию Docker Compose из README
   ansible.builtin.command: docker compose version --short
