@@ -1,7 +1,16 @@
 name: inventory-staging
 
+x-app-logging: &app-logging
+  driver: journald
+  options:
+    tag: inventory-production
+    labels: com.docker.compose.service
+    mode: non-blocking
+    max-buffer-size: "1m"
+
 services:
   db:
+    logging: *app-logging
     image: ${STAGING_DB_IMAGE:?STAGING_DB_IMAGE is required}
     pull_policy: always
     user: postgres
@@ -22,6 +31,7 @@ services:
     restart: unless-stopped
 
   backend:
+    logging: *app-logging
     image: ${STAGING_BACKEND_IMAGE:?STAGING_BACKEND_IMAGE is required}
     deploy:
       replicas: 2
@@ -54,6 +64,7 @@ services:
     restart: unless-stopped
 
   nginx:
+    logging: *app-logging
     image: ${STAGING_FRONTEND_IMAGE:?STAGING_FRONTEND_IMAGE is required}
     pull_policy: always
     user: "101:101"

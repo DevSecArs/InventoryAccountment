@@ -44,6 +44,46 @@ services:
       - observability
     depends_on:
       - prometheus
+      - loki
+
+  loki:
+    image: 192.168.56.111:5000/grafana/loki:3.7.10@sha256:b43c257ccfc925d4a50b8717cac61a3b51df8c48d01847936057e5c4075a24a7
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 512m
+    command: [-config.file=/etc/loki/config.yml]
+    volumes:
+      - ./loki/config.yml:/etc/loki/config.yml:ro
+      - loki_data:/loki
+    networks:
+      - observability
+
+  alloy:
+    image: 192.168.56.111:5000/grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
+    restart: unless-stopped
+    cpus: 0.25
+    mem_limit: 256m
+    user: "473:473"
+    group_add:
+      - "${JOURNAL_GID:?Set JOURNAL_GID to the host systemd-journal group ID}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [run, --disable-reporting, --storage.path=/var/lib/alloy/data, /etc/alloy/config.alloy]
+    environment:
+      RUNNER_UNIT: ${RUNNER_UNIT:?Set RUNNER_UNIT to the runner systemd unit}
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - type: bind
+        source: ${JOURNAL_DIRECTORY:?Set JOURNAL_DIRECTORY to the active system journal directory}
+        target: /journal
+        read_only: true
+        bind:
+          create_host_path: false
+      - alloy_data:/var/lib/alloy/data
+    networks:
+      - observability
+    depends_on:
+      - loki
 
   node-exporter:
     image: 192.168.56.111:5000/prom/node-exporter:v1.10.2@sha256:3ac34ce007accad95afed72149e0d2b927b7e42fd1c866149b945b84737c62c3
@@ -65,3 +105,5 @@ networks:
 volumes:
   prometheus_data:
   grafana_data:
+  loki_data:
+  alloy_data:

@@ -1,0 +1,98 @@
+loki.source.journal "vm" {
+	path          = "/journal"
+	max_age       = "1h"
+	relabel_rules = loki.relabel.journal.rules
+	forward_to    = [loki.process.mask.receiver]
+}
+
+loki.relabel "journal" {
+	forward_to = []
+
+	// Отбираем системные записи и исключаем из них сообщения контейнеров.
+	rule {
+		source_labels = ["__journal_container_id_full", "__journal__systemd_unit", "__journal__transport", "__journal_syslog_identifier"]
+		regex         = ";(systemd-(journald|logind|networkd|resolved|udevd)[.]service;.*;.*|[^;]*;kernel;.*|[^;]*;[^;]*;inventory-observability)"
+		target_label  = "source"
+		replacement   = "ubuntu"
+	}
+
+	rule {
+		source_labels = ["__journal_container_id_full", "__journal__systemd_unit"]
+		regex         = ";docker[.]service"
+		target_label  = "source"
+		replacement   = "docker"
+	}
+
+	rule {
+		source_labels = ["__journal_container_id_full", "__journal__systemd_unit"]
+		regex         = ";" + string.replace(sys.env("RUNNER_UNIT"), ".", "[.]")
+		target_label  = "source"
+		replacement   = "runner"
+	}
+
+	rule {
+		source_labels = ["source"]
+		regex         = ".+"
+		target_label  = "environment"
+		replacement   = "shared"
+	}
+
+	rule {
+		source_labels = ["__journal_container_tag", "__journal_com_docker_compose_service"]
+		regex         = "inventory-(dev|production);(backend|nginx|db)"
+		target_label  = "source"
+		replacement   = "$2"
+	}
+
+	rule {
+		source_labels = ["__journal_container_tag", "__journal_com_docker_compose_service"]
+		regex         = "inventory-(dev|production);(backend|nginx|db)"
+		target_label  = "environment"
+		replacement   = "$1"
+	}
+
+	rule {
+		source_labels = ["source"]
+		regex         = ".+"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__journal_container_name"]
+		regex         = ".+"
+		target_label  = "container"
+	}
+}
+
+loki.process "mask" {
+	forward_to = [loki.write.local.receiver]
+
+	// Маскируем известные поля, параметры URL и пароль в строке подключения.
+	stage.replace {
+		expression = `(?:/|https?://)[^\s"'<>?]*\?([^\s"'<>]+)`
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = `://[^:/\s@]+:([^/\s@]+)@`
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = `(?i)"(?:password|passwd|[\w-]*(?:token|secret)|api[_-]?key|authorization|(?:set-)?cookie)"\s*:\s*"((?:[^"\\]|\\.)*)"`
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = `(?i)\b(?:password|passwd|[\w-]*(?:token|secret)|api[_-]?key|authorization|(?:set-)?cookie)\s*[:=]\s*("(?:[^"\\]|\\.)*"|'[^']*'|(?:bearer\s+|basic\s+)?[^\s,;"}]+)`
+		replace    = "[REDACTED]"
+	}
+}
+
+loki.write "local" {
+	endpoint {
+		url                 = "http://loki:3100/loki/api/v1/push"
+		batch_size          = "128KiB"
+		max_backoff_retries = 5
+	}
+}

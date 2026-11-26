@@ -5,6 +5,8 @@
 - Prometheus: http://192.168.56.111:9090
 - Grafana: http://192.168.56.111:3000
 - Node Exporter: адрес Docker bridge на VM, порт 9100
+- Loki: `http://loki:3100` в сети мониторинга, источник Loki в Grafana Explore
+- Alloy: журналы ВМ из journald, позиции чтения в томе `alloy_data`
 - Backend: /metrics, /health/live, /health/ready
 - Dashboard Grafana: InventoryAccountment — наблюдаемость
 - Правило Prometheus: BackendUnavailable
@@ -20,22 +22,68 @@ inventory-monitoring. Grafana и Prometheus опубликованы на 0.0.0.
 Все команды — Bash на VM 192.168.56.111 из корня этой рабочей копии.
 Dev использует docker-compose.yml, Production — deploy/docker-compose.staging.yml.
 Сначала запустите monitoring: он создаёт внешнюю сеть inventory-observability.
-К ней постоянно подключены только backend приложения и Prometheus/Grafana.
+К ней подключены backend приложения, Prometheus, Grafana, Loki и Alloy.
 БД и Nginx остаются в сети своего приложения. При штатном deploy/откате
 используется текущий Compose с постоянными DNS aliases backend-dev/backend-production.
 Старый checkout без этих настроек не обеспечивает мониторинг автоматически.
 
-1. Проверьте место и Docker; запустите registry по README. Не очищайте тома.
+1. Проверьте драйвер существующих контейнеров, журнал и службу runner.
+Следующие команды читают только метаданные и пишут одну безопасную запись в журнал.
 
 ```bash
-df -h /
-docker info
+docker info --format 'driver={{.LoggingDriver}} root={{.DockerRootDir}}'
+for project in inventory-compose inventory-staging; do
+  docker ps -q --filter "label=com.docker.compose.project=$project" |
+    xargs -r docker inspect --format '{{.Name}} {{.HostConfig.LogConfig.Type}}'
+done
+export RUNNER_UNIT=$(sudo cat /opt/actions-runner/.service)
+systemctl show "$RUNNER_UNIT" -p Id -p User -p WorkingDirectory -p ActiveState
+export JOURNAL_GID=$(getent group systemd-journal | cut -d: -f3)
+machine_id=$(cat /etc/machine-id)
+marker="inventory-journal-$(date +%s)-$$"
+logger -t inventory-observability "$marker"
+sudo journalctl --sync
+unset JOURNAL_DIRECTORY
+for root in /var/log/journal /run/log/journal; do
+  path="$root/$machine_id"
+  if sudo test -f "$path/system.journal" &&
+    sudo journalctl --directory "$path" --since '-1 minute' -o cat +      SYSLOG_IDENTIFIER=inventory-observability | grep -Fxq "$marker"; then
+    export JOURNAL_DIRECTORY="$path"
+    break
+  fi
+done
+test -n "${JOURNAL_DIRECTORY:-}" && test -n "$JOURNAL_GID"
+sudo stat -c '%n %U:%G %a' "$JOURNAL_DIRECTORY" "$JOURNAL_DIRECTORY/system.journal"
+sudo journalctl --disk-usage
+sudo df -h / "$(docker info --format '{{.DockerRootDir}}')" "$JOURNAL_DIRECTORY"
+```
+
+Ожидаются активная служба `actions.runner.*.service` пользователя `gha-runner`,
+каталог `/opt/actions-runner` и журнал, читаемый группой `systemd-journal`.
+`/var/log/journal` означает постоянное хранение, `/run/log/journal` — хранение
+до перезагрузки. Если служба или доступ отличаются, выясните фактическую
+конфигурацию до запуска. При смене режима journald повторите выбор каталога
+и пересоздайте Alloy. В пределах Docker Root Dir нужно место на образы,
+ожидаемый объём журналов за 72 часа и временные данные compactor.
+Loki удаляет данные асинхронно по истечении 72 часов. Compactor запускает
+обработку каждые 10 минут и удаляет уже помеченные файлы с задержкой 1 час.
+Контролируйте фактический расход места через `df` и
+`sudo du -sh "$(docker volume inspect -f '{{.Mountpoint}}' inventory-monitoring_loki_data)"`.
+Loki не освобождает место по
+порогу заполнения диска. У Alloy есть ограничение размера пакета и числа
+повторов отправки, у приложения — буфер Docker 1 МБ на контейнер. При
+переполнении буфера или исчерпании повторов возможны потери; позиции чтения
+помогают при штатном перезапуске, но не гарантируют доставку каждой строки.
+
+Запуск registry по README:
+
+```bash
 docker compose -f docker-compose.registry.yml up -d
 curl -fsS http://192.168.56.111:5000/v2/
 ```
 
 2. Скопируйте все платформы с сохранением проверенного digest (нужен Skopeo).
-При любой ошибке остановитесь. Источники и версии сохранены из исходной реализации.
+При любой ошибке остановитесь.
 
 ```bash
 set -euo pipefail
@@ -46,6 +94,8 @@ done <<'EOF'
 docker.io/prom/prometheus@sha256:49214755b6153f90a597adcbff0252cc61069f8ab69ce8411285cd4a560e8038 prom/prometheus:v3.7.3
 docker.io/grafana/grafana@sha256:70d9599b186ce287be0d2c5ba9a78acb2e86c1a68c9c41449454d0fc3eeb84e8 grafana/grafana:12.3.0
 docker.io/prom/node-exporter@sha256:3ac34ce007accad95afed72149e0d2b927b7e42fd1c866149b945b84737c62c3 prom/node-exporter:v1.10.2
+docker.io/grafana/loki@sha256:b43c257ccfc925d4a50b8717cac61a3b51df8c48d01847936057e5c4075a24a7 grafana/loki:3.7.10
+docker.io/grafana/alloy@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189 grafana/alloy:v1.22.0
 EOF
 ```
 
@@ -53,9 +103,13 @@ EOF
 `sha256sum` согласно README. Compose закреплён по этим digest.
 
 3. Сохраните пароль вне Git, не перезаписывая существующий файл.
+Задайте `MONITORING_ENV=dev` или `MONITORING_ENV=production` для уже
+работающего окружения и экспортируйте переменную. Сохраните значения
+`JOURNAL_DIRECTORY`, `JOURNAL_GID` и `RUNNER_UNIT` из шага 1
+в окружении этой оболочки.
 
 ```bash
-export MONITORING_ENV=dev
+: "${MONITORING_ENV:?Export MONITORING_ENV=dev or MONITORING_ENV=production}"
 export NODE_EXPORTER_LISTEN_ADDRESS=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
 mkdir -p "$HOME/.config/inventory-monitoring"
 chmod 700 "$HOME/.config/inventory-monitoring"
@@ -63,10 +117,15 @@ if [ ! -e "$HOME/.config/inventory-monitoring/grafana.env" ]; then
   (umask 077; printf 'GRAFANA_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$HOME/.config/inventory-monitoring/grafana.env")
 fi
 chmod 600 "$HOME/.config/inventory-monitoring/grafana.env"
-docker compose --env-file "$HOME/.config/inventory-monitoring/grafana.env" \
-  -f monitoring/docker-compose.yml config --quiet
-docker compose --env-file "$HOME/.config/inventory-monitoring/grafana.env" \
-  -f monitoring/docker-compose.yml up -d
+mon() {
+  docker compose --env-file "$HOME/.config/inventory-monitoring/grafana.env" \
+    -f monitoring/docker-compose.yml "$@"
+}
+mon config --quiet
+mon pull loki alloy
+mon run --rm --no-deps loki -config.file=/etc/loki/config.yml -verify-config=true
+mon run --rm --no-deps alloy validate /etc/alloy/config.alloy
+mon up -d
 ```
 
 Node Exporter использует host PID/network и корень VM. Он слушает только
@@ -79,6 +138,9 @@ Node Exporter использует host PID/network и корень VM. Он с�
 Для Production используйте существующий `deploy/staging-request.sh` от gha-runner
 и только реально зарегистрированный успешный выпуск, как описано в README.
 Не создавайте запись выпуска ради проверки мониторинга.
+При применении новой конфигурации штатное пересоздание контейнеров активирует
+`journald` только для backend, Nginx и PostgreSQL. Драйвер Docker по умолчанию
+сохраняется, старые журналы другого драйвера в Loki не переносятся.
 
 5. При переключении остановите предыдущее приложение штатно, сохранив тома,
 затем выберите `export MONITORING_ENV=production` (или `dev`) и повторите
@@ -89,6 +151,76 @@ Node Exporter использует host PID/network и корень VM. Он с�
 Выбранное окружение без двух реплик вызывает BackendUnavailable спустя минуту.
 
 ## Ручная приёмка этапа 1
+
+На ВМ из корня рабочей копии, в оболочке с функцией `mon` и переменными
+из первоначального запуска, после разрешённого применения конфигурации:
+
+```bash
+case "$MONITORING_ENV" in
+  dev) project=inventory-compose; app=http://127.0.0.1:8080 ;;
+  production) project=inventory-staging; app=http://192.168.56.111:8081 ;;
+esac
+docker ps -q --filter "label=com.docker.compose.project=$project" |
+  xargs -r docker inspect --format '{{.Name}} {{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "tag"}}'
+sudo journalctl --since '-1 hour' "CONTAINER_TAG=inventory-$MONITORING_ENV" -F COM_DOCKER_COMPOSE_SERVICE
+mon exec grafana wget -qO- http://loki:3100/ready
+mon exec grafana wget -qO- http://loki:3100/services
+mon exec alloy id
+mon exec alloy test -r /journal/system.journal
+mon exec alloy find /var/lib/alloy/data -name positions.yml
+marker="inventory-logs-$(date +%s)-$$"
+logger -t inventory-observability "$marker password=fake-password token=fake-token"
+curl -fsS -D - -o /dev/null "$app/version?token=$marker"
+db=$(docker ps -q --filter "label=com.docker.compose.project=$project" \
+  --filter label=com.docker.compose.service=db)
+printf "DO \$\$ BEGIN RAISE LOG '%s'; END \$\$;\n" "$marker" |
+  docker exec -i "$db" sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+for unit in docker.service "$RUNNER_UNIT"; do
+  sudo journalctl --since '-1 hour' "_SYSTEMD_UNIT=$unit" --no-pager -o json |
+    jq -r 'select(has("CONTAINER_ID_FULL") | not) | .MESSAGE' | tail -n 1
+done
+```
+
+Ожидаются четыре контейнера приложения с драйвером `journald` и тегом
+`inventory-dev` или `inventory-production`, имена `backend`, `nginx`, `db`
+в метаданных journald, ответ `ready` от Loki, `compactor` в состоянии
+`Running` и файл позиций Alloy после чтения журнала. Запрос `/version`
+должен вернуть HTTP 200.
+Сравните последние безопасные сообщения Docker и runner с Grafana локально,
+без копирования содержимого в отчёт. Если свежей записи службы нет, дождитесь
+её штатной активности. Для команд сравнения нужен `jq`.
+
+В Grafana Explore выберите Loki, диапазон «Последний час» и следующие LogQL.
+Подставьте окружение, маркер и `X-Request-ID` из ответа `/version`.
+
+| Источник | Запрос и ожидаемое совпадение |
+| --- | --- |
+| Backend | `{source="backend",environment="dev"} \|= "<X-Request-ID>"` — запись HTTP |
+| Nginx | `{source="nginx",environment="dev"} \|= "/version?[REDACTED]"` — свежий HTTP 200 |
+| PostgreSQL | `{source="db",environment="dev"} \|= "<marker>"` — запись RAISE LOG |
+| Docker | `{source="docker",environment="shared"}` — свежая строка `docker.service` |
+| Ubuntu | `{source="ubuntu",environment="shared"} \|= "<marker>"` — одна строка, `fake-password` и `fake-token` заменены на `[REDACTED]` |
+| Runner | `{source="runner",environment="shared"}` — свежая строка выбранной службы |
+
+Сопоставьте время этих записей с CPU, RAM и корневой ФС на панели Inventory.
+Проверьте показания того же экспортера запросами к Prometheus:
+
+```bash
+for query in 'count(rate(node_cpu_seconds_total{job="node",mode="idle"}[5m]))' \
+  'node_memory_MemAvailable_bytes{job="node"}' \
+  'node_filesystem_avail_bytes{job="node",mountpoint="/",fstype!~"tmpfs|overlay"}'; do
+  curl -fsSG http://127.0.0.1:9090/api/v1/query --data-urlencode "query=$query"
+done
+```
+
+Ожидаются непустые результаты для числа CPU и доступных байт RAM и диска.
+После разрешённого пересоздания `mon up -d --no-deps --force-recreate loki alloy grafana`
+дождитесь `ready` и повторите запросы в том же абсолютном диапазоне. Старые
+строки и метрики доступны, а уникальный маркер Ubuntu по-прежнему найден один
+раз. Для отката выполните `mon stop alloy loki`, верните прежнюю конфигурацию
+мониторинга и штатно запустите её с тем же именем Compose-проекта. При откате
+драйвера используйте предыдущий Compose приложения и штатное пересоздание
+его контейнеров. Существующие и новые тома сохраняйте.
 
 После запуска приложения подождите два scrape-интервала (30 секунд).
 
