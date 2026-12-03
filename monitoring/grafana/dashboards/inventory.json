@@ -270,6 +270,95 @@
         "overrides": []
       },
       "options": {}
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Версия в GitHub Actions",
+      "description": "Попытки последних 20 запусков каждого workflow. Версия работающего приложения доступна отдельно через /version.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "inventory_ci_run_info{job=\"ci-metadata\"}",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true,
+              "inventory_ci_run_info": true,
+              "instance": true,
+              "job": true,
+              "run_id": true
+            },
+            "indexByName": {
+              "workflow": 0,
+              "branch": 1,
+              "pr_link": 2,
+              "pr_head": 3,
+              "run_sha": 4,
+              "run_link": 5,
+              "attempt": 6,
+              "event": 7,
+              "started_at": 8
+            },
+            "renameByName": {
+              "started_at": "Начало попытки (UTC)",
+              "workflow": "Workflow",
+              "event": "Событие",
+              "branch": "Ветка",
+              "pr_link": "PR",
+              "pr_head": "Head SHA PR",
+              "run_sha": "SHA запуска",
+              "run_link": "Запуск",
+              "attempt": "Попытка"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": "^(PR|Запуск)$" },
+            "properties": [
+              { "id": "custom.cellOptions", "value": { "type": "markdown" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "SHA запуска" },
+            "properties": [
+              { "id": "custom.width", "value": 330 }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "enablePagination": true,
+        "sortBy": [{ "displayName": "Начало попытки (UTC)", "desc": true }]
+      }
     }
   ],
   "templating": {

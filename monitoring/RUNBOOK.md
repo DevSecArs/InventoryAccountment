@@ -314,6 +314,73 @@ docker compose --env-file "$HOME/.config/inventory-monitoring/grafana.env" \
 Ожидается SUCCESS без ошибок. Запуск и проверка конфигурации не подтверждают
 сквозной выпуск или учебный инцидент этапа 3.
 
+## Какую версию проверяет GitHub Actions
+
+На ВМ из корня рабочей копии, в Bash с функцией `mon` и переменными
+мониторинга из раздела первоначального запуска, подготовьте fine-grained
+токен только для этого репозитория с правами чтения Actions и Pull requests.
+Для контейнера используйте существующий закреплённый Python-образ из registry.
+
+```bash
+export CI_METADATA_UID="$(id -u)" CI_METADATA_GID="$(id -g)"
+export GITHUB_METADATA_TOKEN_FILE="$HOME/.config/inventory-monitoring/github-token"
+if [ ! -e "$GITHUB_METADATA_TOKEN_FILE" ]; then
+  read -rsp 'GitHub token: ' ci_read_token && printf '\n' &&
+    (umask 077; printf '%s\n' "$ci_read_token" > "$GITHUB_METADATA_TOKEN_FILE")
+  unset ci_read_token
+fi
+chmod 600 "$GITHUB_METADATA_TOKEN_FILE"
+test -s "$GITHUB_METADATA_TOKEN_FILE" &&
+  mon --profile ci-metadata config --quiet &&
+  mon --profile ci-metadata up -d --no-deps ci-metadata &&
+  mon up -d --no-deps --force-recreate prometheus
+```
+
+Сборщик опрашивает API вне runner примерно раз в минуту. Он публикует
+попытки последних 20 запусков каждого из двух workflow. При временной
+ошибке остаётся последняя успешная выборка до восстановления связи или
+перезапуска сборщика. Токен используется только внутри контейнера.
+
+```bash
+curl -fsSG http://127.0.0.1:9090/api/v1/query \
+  --data-urlencode 'query=inventory_ci_metadata_last_success_timestamp_seconds'
+curl -fsSG http://127.0.0.1:9090/api/v1/query \
+  --data-urlencode 'query=inventory_ci_run_info{job="ci-metadata"}'
+```
+
+Ожидаются ненулевое время последнего успешного чтения и строки с workflow,
+ID запуска и номером попытки. В панели Inventory откройте таблицу «Версия в
+GitHub Actions» с диапазоном, заканчивающимся текущим временем.
+
+1. Откройте свежий PR-запуск Ansible Infrastructure с новым именем. Сверьте
+   ссылку и номер PR, первые семь знаков head SHA и полный SHA запуска с
+   именем запуска в GitHub Actions. Для PR merge SHA может отличаться от
+   head SHA. У старых PR-запусков без такого имени SHA запуска обозначен
+   как «Не подтверждён».
+2. Откройте существующий push CI без однозначной связи с PR. Сверьте ветку
+   и SHA с запуском, а связь — с ответом API. В таблице ожидается пометка
+   «Нет однозначной связи с PR».
+3. Для существующего запуска с повторной попыткой сверяйте каждую строку
+   с соответствующим URL в Actions. Ожидается один и тот же ID, разные
+   номера попыток и совпадение проверяемого SHA.
+
+На машине оператора с `gh` выполните запросы с ID запуска из таблицы:
+
+```bash
+repo=DevSecArs/InventoryAccountment
+read -rp 'ID запуска: ' run_id
+gh api "repos/$repo/actions/runs/$run_id" --jq '{id,event,head_branch,head_sha,run_attempt,display_title}'
+read -rp 'Номер попытки: ' attempt
+gh api "repos/$repo/actions/runs/$run_id/attempts/$attempt" --jq '{id,run_attempt,head_sha,display_title}'
+# Для push используйте head_sha из ответа о запуске.
+read -rp 'SHA push: ' push_sha
+gh api --paginate "repos/$repo/commits/$push_sha/pulls" --jq '.[] | {number,base:.base.ref,head:.head.sha,html_url}'
+```
+
+Для отката остановите источник командой `mon --profile ci-metadata stop ci-metadata`
+и верните прежние конфигурации панели и Prometheus. Пересоздайте Prometheus
+с тем же Compose-проектом и томом.
+
 ## Проверка мониторинга
 
 Выполнить из корня репозитория:

@@ -85,6 +85,28 @@ services:
     depends_on:
       - loki
 
+  ci-metadata:
+    profiles: [ci-metadata]
+    image: 192.168.56.111:5000/library/python:3.12.12-slim@sha256:f3fa41d74a768c2fce8016b98c191ae8c1bacd8f1152870a3f9f87d350920b7c
+    restart: unless-stopped
+    cpus: 0.1
+    mem_limit: 64m
+    user: "${CI_METADATA_UID:-1000}:${CI_METADATA_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [python, -Bu, /opt/ci_metadata.py]
+    volumes:
+      - ./ci_metadata.py:/opt/ci_metadata.py:ro
+      - type: bind
+        source: ${GITHUB_METADATA_TOKEN_FILE:-/etc/inventory-monitoring/github-token}
+        target: /run/secrets/github-token
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - observability
+
   node-exporter:
     image: 192.168.56.111:5000/prom/node-exporter:v1.10.2@sha256:3ac34ce007accad95afed72149e0d2b927b7e42fd1c866149b945b84737c62c3
     restart: unless-stopped
