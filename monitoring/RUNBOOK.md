@@ -324,6 +324,8 @@ docker compose --env-file "$HOME/.config/inventory-monitoring/grafana.env" \
 ```bash
 export CI_METADATA_UID="$(id -u)" CI_METADATA_GID="$(id -g)"
 export GITHUB_METADATA_TOKEN_FILE="$HOME/.config/inventory-monitoring/github-token"
+export CI_METADATA_STATE_DIR="$HOME/.config/inventory-monitoring/ci-state"
+install -d -m 700 "$CI_METADATA_STATE_DIR"
 if [ ! -e "$GITHUB_METADATA_TOKEN_FILE" ]; then
   read -rsp 'GitHub token: ' ci_read_token && printf '\n' &&
     (umask 077; printf '%s\n' "$ci_read_token" > "$GITHUB_METADATA_TOKEN_FILE")
@@ -410,8 +412,8 @@ Prometheus читает их каждые 10 секунд.
    `queued`, `in_progress` и результаты завершения. Сравните время первого
    изменения в выводе API и в Grafana. Допустимо до 60 секунд. Остановите
    опрос через Ctrl+C.
-2. Дождитесь завершения всех запусков двух workflow. В таблице должна остаться
-   одна строка последнего завершённого запуска с исходом и временем GitHub
+2. Дождитесь завершения всех запусков двух workflow. В таблице останутся
+   задания последнего завершённого запуска с исходами и временем GitHub
    (`updated_at` завершённой попытки). Ссылка ведёт на эту попытку.
 3. На отдельном стенде с разрешением на остановку выполните
    `mon --profile ci-metadata stop ci-metadata`. В течение двух обновлений
@@ -425,6 +427,90 @@ Prometheus читает их каждые 10 секунд.
 к версии предыдущего этапа. Выполните
 `mon --profile ci-metadata up -d --no-deps --force-recreate ci-metadata prometheus`
 с тем же Compose-проектом и томами.
+
+### Какая проверка упала
+
+На ВМ из корня рабочей копии с переменными и функцией `mon` выше выполните:
+
+```bash
+export CI_METADATA_STATE_DIR="$HOME/.config/inventory-monitoring/ci-state"
+install -d -m 700 "$CI_METADATA_STATE_DIR"
+mon --profile ci-metadata config --quiet &&
+  mon --profile ci-metadata up -d --no-deps --force-recreate ci-metadata grafana
+curl -fsSG http://127.0.0.1:9090/api/v1/query \
+  --data-urlencode 'query=inventory_ci_alert_last_success_timestamp_seconds'
+```
+
+Ожидаются ненулевое время последней синхронизации и правило «GitHub Actions —
+сбой задания» в Grafana **Alerting → Alert rules → Inventory**. При первом запуске
+сборщик начинает наблюдение с текущего времени. Уже завершённые к этому
+моменту попытки не поднимают тревоги. Состояние и номера обработанных попыток
+хранятся в `$CI_METADATA_STATE_DIR/alerts.sqlite3`. Сохраняйте каталог при
+перезапусках и откате. Потеря данных Prometheus или истечение срока хранения
+Loki не сбрасывают состояние в SQLite.
+
+Контрольные события подавайте только на изолированном стенде с отдельным
+каталогом состояния и отдельной Grafana. В Bash на этом стенде задайте
+ID архивного CI-запуска с известной попыткой 2, чтобы сверить ссылку правила:
+
+```bash
+export CHECK_RUN_ID=43247894315
+ci_case() {
+  mon --profile ci-metadata exec -T -w /opt ci-metadata python -B - "$CHECK_RUN_ID" "$1" <<'PY'
+import sqlite3
+import sys
+from contextlib import closing
+from datetime import UTC, datetime
+from ci_metadata import ALERT_DB, reconcile_run
+
+run_id, name = int(sys.argv[1]), sys.argv[2]
+attempt, status, result = {
+    'running': (1, 'in_progress', None),
+    'timed_out': (1, 'completed', 'timed_out'),
+    'failure': (2, 'completed', 'failure'),
+    'cancelled': (3, 'completed', 'cancelled'),
+    'success': (4, 'completed', 'success'),
+    'replay': (2, 'completed', 'failure'),
+}[name]
+now = datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+class Fixture:
+    def jobs(self, run_id, attempt):
+        return [{'id': attempt, 'name': 'Проверка оповещения',
+                 'status': status, 'conclusion': result,
+                 'started_at': '2020-01-01T00:00:00Z'}]
+
+with closing(sqlite3.connect(ALERT_DB)) as db:
+    latest = {'id': run_id, 'run_attempt': attempt, 'status': status,
+              'conclusion': result, 'updated_at': now}
+    reconcile_run(db, Fixture(), 'CI', latest, now)
+PY
+}
+```
+
+1. Выполните `ci_case running`, дождитесь двух циклов оценки, затем выполните
+   `ci_case timed_out`. Ожидается Normal в обоих случаях.
+2. Выполните `ci_case failure`. Ожидается Firing с именем задания и ссылкой
+   на попытку 2. Сверьте номер в адресе Actions.
+3. Выполните `ci_case cancelled`. Тревога попытки 2 остаётся Firing.
+   Остановите и снова запустите `ci-metadata` теми же командами из проверки
+   этапа 2. После возобновления сбора ожидается прежняя активная тревога.
+4. Выполните `ci_case success`. Ожидается Normal. Выполните `ci_case replay`
+   и убедитесь, что тревога не открылась повторно.
+
+При согласованном откате временно замените содержимое
+`monitoring/grafana/provisioning/alerting/ci.yml` следующим:
+
+```yaml
+apiVersion: 1
+deleteRules:
+  - orgId: 1
+    uid: inventory-ci-job-failed
+```
+
+Выполните `mon up -d --no-deps --force-recreate grafana` и проверьте, что
+правило исчезло. Затем верните файлы этапа к предыдущей версии и пересоздайте
+сборщик с тем же Compose-проектом. Каталог SQLite сохраните.
 
 ## Проверка мониторинга
 

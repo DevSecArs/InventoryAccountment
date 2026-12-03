@@ -397,7 +397,7 @@
       "id": 12,
       "type": "table",
       "title": "Текущий этап CI/CD",
-      "description": "Задания всех активных запусков CI и Ansible Infrastructure. В простое показан последний завершённый запуск.",
+      "description": "Задания всех активных запусков CI и Ansible Infrastructure. В простое показаны задания последнего завершённого запуска.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "x": 0, "y": 52, "w": 24, "h": 10 },
       "targets": [

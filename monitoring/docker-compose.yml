@@ -104,6 +104,11 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: ${CI_METADATA_STATE_DIR:-/var/lib/inventory-monitoring/ci-state}
+        target: /var/lib/ci-metadata
+        bind:
+          create_host_path: false
     networks:
       - observability
 
