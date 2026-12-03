@@ -15,6 +15,7 @@ scrape_configs:
       - targets: ["host.docker.internal:9100"]
 
   - job_name: ci-metadata
+    scrape_interval: 10s
     dns_sd_configs:
       - names: ["ci-metadata"]
         type: A
